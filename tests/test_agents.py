@@ -969,6 +969,16 @@ class TestRunResult:
         else:
             assert isinstance(result, str)
 
+    @pytest.mark.parametrize("agent_class", [CodeAgent, ToolCallingAgent])
+    def test_token_usage_counts_only_current_run_when_not_resetting(self, agent_class):
+        agent = agent_class(tools=[], model=FakeLLMModel(), max_steps=1, return_full_result=True)
+
+        first_result = agent.run("First task")
+        second_result = agent.run("Second task", reset=False)
+
+        assert first_result.token_usage == TokenUsage(input_tokens=10, output_tokens=20)
+        assert second_result.token_usage == TokenUsage(input_tokens=10, output_tokens=20)
+
 
 class TestMultiStepAgent:
     def test_instantiation_disables_logging_to_terminal(self):
