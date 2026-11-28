@@ -16,7 +16,7 @@ import inspect
 import os
 import warnings
 from textwrap import dedent
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 from unittest.mock import MagicMock, patch
 
 import mcp
@@ -25,7 +25,15 @@ import PIL.Image
 import pytest
 
 from smolagents.agent_types import _AGENT_TYPE_MAPPING
-from smolagents.tools import AUTHORIZED_TYPES, Tool, ToolCollection, launch_gradio_demo, tool, validate_tool_arguments
+from smolagents.tools import (
+    AUTHORIZED_TYPES,
+    Tool,
+    ToolCollection,
+    get_tools_definition_code,
+    launch_gradio_demo,
+    tool,
+    validate_tool_arguments,
+)
 
 from .utils.markers import require_run_all
 
@@ -605,6 +613,49 @@ class TestTool:
         # Verify functionality
         test_input = "Hello, world!"
         assert recreated_tool(test_input) == test_input.upper()
+
+    @staticmethod
+    def _make_typing_annotated_tools():
+        @tool
+        def search(query: str, mode: Literal["fast", "deep"] = "fast", limit: Optional[int] = None) -> str:
+            """Search.
+
+            Args:
+                query: The query.
+                mode: The search mode.
+                limit: The maximum number of results.
+            """
+            return f"{query}-{mode}-{limit}"
+
+        class SearchTool(Tool):
+            name = "search_tool"
+            description = "Search."
+            inputs = {
+                "query": {"type": "string", "description": "The query."},
+                "mode": {"type": "string", "description": "The search mode."},
+            }
+            output_type = "string"
+
+            def forward(self, query: str, mode: Literal["fast", "deep"]) -> str:
+                return f"{query}-{mode}"
+
+        return search, SearchTool()
+
+    def test_from_dict_roundtrip_with_typing_annotations(self):
+        search, search_tool = self._make_typing_annotated_tools()
+        recreated_search = Tool.from_dict(search.to_dict())
+        assert recreated_search.inputs == search.inputs
+        assert recreated_search(query="q", mode="deep") == "q-deep-None"
+        recreated_search_tool = Tool.from_dict(search_tool.to_dict())
+        assert recreated_search_tool(query="q", mode="fast") == "q-fast"
+
+    def test_get_tools_definition_code_with_typing_annotations(self):
+        search, search_tool = self._make_typing_annotated_tools()
+        code = get_tools_definition_code({search.name: search, search_tool.name: search_tool})
+        namespace = {}
+        exec(code, namespace)  # A remote executor runs this code in a fresh namespace
+        assert namespace["search"](query="q", mode="deep") == "q-deep-None"
+        assert namespace["search_tool"](query="q", mode="fast") == "q-fast"
 
     def test_tool_from_dict_invalid(self):
         # Missing code key

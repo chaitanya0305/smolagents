@@ -25,6 +25,7 @@ import sys
 import tempfile
 import textwrap
 import types
+import typing
 import warnings
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -339,6 +340,11 @@ class Tool(BaseTool):
             forward_source_code = add_self_argument(forward_source_code)
             forward_source_code = forward_source_code.replace("@tool", "").strip()
             tool_code += "\n\n" + textwrap.indent(forward_source_code, "    ")
+            tool_code = tool_code.replace(
+                "from typing import Any, Optional",
+                get_typing_imports_code(forward_source_code, default_names=("Any", "Optional")),
+                1,
+            )
 
         else:  # If the tool was not created by the @tool decorator, it was made by subclassing Tool
             if type(self).__name__ in [
@@ -352,7 +358,8 @@ class Tool(BaseTool):
 
             validate_tool_attributes(self.__class__)
 
-            tool_code = "from typing import Any, Optional\n" + instance_to_source(self, base_cls=Tool)
+            tool_code = instance_to_source(self, base_cls=Tool)
+            tool_code = get_typing_imports_code(tool_code, default_names=("Any", "Optional")) + "\n" + tool_code
 
         requirements = {el for el in get_imports(tool_code) if el not in sys.stdlib_module_names} | {"smolagents"}
 
@@ -1332,6 +1339,31 @@ class PipelineTool(Tool):
         return decoded_outputs
 
 
+def get_typing_imports_code(tool_code: str, default_names: tuple[str, ...] = ("Any",)) -> str:
+    """Return a `from typing import ...` line covering the typing names used in the annotations of `tool_code`.
+
+    Annotations in a `def` are evaluated when the function is defined, so exported tool code must import names
+    like `Optional` or `Literal` that appear in the `forward` signature.
+    """
+    names = set(default_names)
+    for node in ast.walk(ast.parse(tool_code)):
+        annotations = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            all_args = arguments.posonlyargs + arguments.args + arguments.kwonlyargs
+            all_args += [arg for arg in (arguments.vararg, arguments.kwarg) if arg is not None]
+            annotations = [arg.annotation for arg in all_args] + [node.returns]
+        elif isinstance(node, ast.AnnAssign):
+            annotations = [node.annotation]
+        for annotation in annotations:
+            if annotation is None:
+                continue
+            for sub_node in ast.walk(annotation):
+                if isinstance(sub_node, ast.Name) and hasattr(typing, sub_node.id):
+                    names.add(sub_node.id)
+    return f"from typing import {', '.join(sorted(names))}"
+
+
 def get_tools_definition_code(tools: dict[str, Tool]) -> str:
     tool_codes = []
     for tool in tools.values():
@@ -1342,10 +1374,9 @@ def get_tools_definition_code(tools: dict[str, Tool]) -> str:
         tool_codes.append(tool_code)
 
     tool_definition_code = "\n".join([f"import {module}" for module in BASE_BUILTIN_MODULES])
+    tool_definition_code += "\n" + get_typing_imports_code("\n\n".join(tool_codes)) + "\n"
     tool_definition_code += textwrap.dedent(
         """
-    from typing import Any
-
     class Tool:
         def __call__(self, *args, **kwargs):
             return self.forward(*args, **kwargs)
