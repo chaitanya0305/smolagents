@@ -17,6 +17,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import uuid
 from collections.abc import Generator
 from contextlib import nullcontext as does_not_raise
@@ -2568,6 +2569,51 @@ final_answer("Final report.")
         with manager_toolcalling_agent.logger.console.capture() as capture:
             manager_toolcalling_agent.visualize()
         assert "├──" in capture.get()
+
+    def test_managed_agent_run_does_not_count_against_code_timeout(self):
+        """A managed agent that runs longer than the manager's code timeout must still return its answer."""
+
+        class SlowManagedModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, tools_to_call_from=None, stop_sequences=None):
+                time.sleep(1.5)  # e.g. a slow LLM call
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ChatMessageToolCall(
+                            id="call_0",
+                            type="function",
+                            function=ChatMessageToolCallFunction(name="final_answer", arguments="Paris"),
+                        )
+                    ],
+                )
+
+        class ManagerModel(Model):
+            model_id = "fake_model"
+
+            def generate(self, messages, stop_sequences=None):
+                return ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content='Thought: ask the web agent.\n<code>\nfinal_answer(web_agent(task="Capital of France?"))\n</code>',
+                )
+
+        web_agent = ToolCallingAgent(
+            tools=[], model=SlowManagedModel(), name="web_agent", description="Searches the web.", verbosity_level=0
+        )
+        manager = CodeAgent(
+            tools=[],
+            model=ManagerModel(),
+            managed_agents=[web_agent],
+            max_steps=1,
+            executor_kwargs={"timeout_seconds": 1},
+            verbosity_level=0,
+        )
+        result = manager.run("What is the capital of France?", return_full_result=True)
+        assert manager.memory.steps[1].error is None
+        assert result.state == "success"
+        assert "Paris" in result.output
 
 
 @pytest.fixture

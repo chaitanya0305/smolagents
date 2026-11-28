@@ -21,10 +21,14 @@ import inspect
 import logging
 import math
 import re
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from importlib import import_module
@@ -282,12 +286,74 @@ class ExecutionTimeoutError(Exception):
     pass
 
 
+class _ExecutionDeadline:
+    """Time budget for one code execution.
+
+    The budget can be paused, so that time spent in a managed agent run called from the code
+    is not counted against the code execution timeout.
+    """
+
+    def __init__(self, timeout_seconds: float):
+        self.timeout_seconds = timeout_seconds
+        self._lock = threading.Lock()
+        self._start = time.monotonic()
+        self._paused_total = 0.0
+        self._paused_since: float | None = None
+        self._pause_depth = 0
+
+    @contextmanager
+    def paused(self):
+        with self._lock:
+            if self._pause_depth == 0:
+                self._paused_since = time.monotonic()
+            self._pause_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._pause_depth -= 1
+                if self._pause_depth == 0:
+                    self._paused_total += time.monotonic() - self._paused_since
+                    self._paused_since = None
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._pause_depth > 0
+
+    def remaining(self) -> float:
+        with self._lock:
+            now = time.monotonic()
+            paused = self._paused_total + (now - self._paused_since if self._paused_since is not None else 0.0)
+            return self.timeout_seconds - (now - self._start - paused)
+
+
+# Deadline of the code execution running in the current thread, if a timeout is set
+_current_deadline: ContextVar[_ExecutionDeadline | None] = ContextVar("_current_deadline", default=None)
+
+
+@contextmanager
+def pause_execution_timeout():
+    """Do not count the time spent in this block against the timeout of the code execution running in this thread.
+
+    Does nothing if no code execution with a timeout is running in this thread.
+    """
+    deadline = _current_deadline.get()
+    if deadline is None:
+        yield
+        return
+    with deadline.paused():
+        yield
+
+
 def timeout(timeout_seconds: int):
     """
     Decorator to limit the execution time of a function using threading.
 
     This implementation is cross-platform (works on Windows) and thread-safe (works when
     called from any thread, not just the main thread), unlike signal-based approaches.
+
+    Time spent inside a `pause_execution_timeout()` block (used for managed agent runs) is not
+    counted against the limit.
 
     Args:
         timeout_seconds (`int`): Maximum time in seconds allowed for function execution.
@@ -304,16 +370,30 @@ def timeout(timeout_seconds: int):
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
+            deadline = _ExecutionDeadline(timeout_seconds)
+
+            def run_with_deadline():
+                _current_deadline.set(deadline)
+                return func(*args, **kwargs)
+
             # Create a new ThreadPoolExecutor for each call to avoid threading issues
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(func, *args, **kwargs)
-                try:
-                    result = future.result(timeout=timeout_seconds)
-                    return result
-                except FuturesTimeoutError:
-                    raise ExecutionTimeoutError(
-                        f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
-                    )
+                future = executor.submit(run_with_deadline)
+                while True:
+                    if future.done():
+                        return future.result()
+                    remaining = deadline.remaining()
+                    if deadline.is_paused():
+                        # A managed agent is running: check again later
+                        remaining = max(remaining, 0.1)
+                    elif remaining <= 0:
+                        raise ExecutionTimeoutError(
+                            f"Code execution exceeded the maximum execution time of {timeout_seconds} seconds"
+                        )
+                    try:
+                        return future.result(timeout=remaining)
+                    except FuturesTimeoutError:
+                        continue
 
         return wrapper
 

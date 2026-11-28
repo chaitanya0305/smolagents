@@ -41,6 +41,7 @@ from smolagents.local_python_executor import (
     evaluate_subscript,
     fix_final_answer_code,
     get_safe_module,
+    pause_execution_timeout,
     timeout,
 )
 
@@ -2335,6 +2336,46 @@ result = "completed without timeout"
 """
         result, is_final = evaluate_python_code(code, authorized_imports=["time"], timeout_seconds=None)
         assert result == "completed without timeout"
+
+    def test_pause_execution_timeout(self):
+        """Time spent in a pause_execution_timeout() block (managed agent runs) does not count against the timeout."""
+
+        def managed_agent_like():
+            with pause_execution_timeout():
+                time.sleep(1.5)
+            return "agent report"
+
+        code = "result = managed_agent_like()\nresult"
+        result, _ = evaluate_python_code(
+            code, static_tools={"managed_agent_like": managed_agent_like}, timeout_seconds=1
+        )
+        assert result == "agent report"
+
+    def test_code_still_times_out_after_pause_execution_timeout(self):
+        """The code itself is still limited by the timeout after the paused block."""
+
+        def managed_agent_like():
+            with pause_execution_timeout():
+                time.sleep(1.5)
+            return "agent report"
+
+        code = """
+import time
+managed_agent_like()
+time.sleep(2)
+"""
+        with pytest.raises(ExecutionTimeoutError, match="Code execution exceeded the maximum execution time of 1"):
+            evaluate_python_code(
+                code,
+                static_tools={"managed_agent_like": managed_agent_like},
+                authorized_imports=["time"],
+                timeout_seconds=1,
+            )
+
+    def test_pause_execution_timeout_without_running_code(self):
+        """pause_execution_timeout() is a no-op outside of a code execution."""
+        with pause_execution_timeout():
+            pass
 
     def test_local_executor_custom_timeout(self):
         """Test that LocalPythonExecutor respects custom timeout."""
